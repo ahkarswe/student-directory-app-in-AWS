@@ -1,0 +1,6 @@
+apiVersion: v2
+name: student-directory
+description: Student Directory frontend, API, and internal web gateway
+type: application
+version: 0.1.0
+appVersion: "22021af1233eee3fc144752eafb714ae150aea69"

@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars and replace every placeholder before applying.
+aws_account_id       = "YOUR_AWS_ACCOUNT_ID"
+aws_profile          = "YOUR_AWS_PROFILE"
+github_repository    = "YOUR_GITHUB_OWNER/YOUR_GITHUB_REPOSITORY"
+aws_region           = "ap-southeast-1"
+budget_alert_email   = "YOUR_BILLING_EMAIL"
+monthly_budget_usd   = 100
+
+# Replace with the public IPv4 address you use for kubectl, followed by /32.
+# Do not use 0.0.0.0/0.
+cluster_endpoint_public_access_cidrs = ["YOUR_PUBLIC_IP/32"]
