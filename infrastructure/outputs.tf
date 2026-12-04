@@ -23,11 +23,6 @@ output "github_actions_ecr_push_role_arn" {
   value       = aws_iam_role.github_actions_ecr_push.arn
 }
 
-output "github_actions_eks_deploy_role_arn" {
-  description = "IAM role ARN for the student-directory GitHub Actions Helm deployment workflow."
-  value       = aws_iam_role.github_actions_eks_deploy.arn
-}
-
 output "aws_load_balancer_controller_role_arn" {
   description = "IRSA role ARN used by the AWS Load Balancer Controller in kube-system."
   value       = aws_iam_role.aws_load_balancer_controller.arn

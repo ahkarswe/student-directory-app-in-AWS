@@ -14,7 +14,7 @@ variable "aws_profile" {
 }
 
 variable "github_repository" {
-  description = "GitHub repository allowed to assume the publishing and deployment roles, in owner/name format."
+  description = "GitHub repository allowed to assume the ECR publishing role, in owner/name format."
   type        = string
 
   validation {

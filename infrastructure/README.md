@@ -2,7 +2,7 @@
 
 Terraform provisions the AWS resources used by the Student Directory sample in the AWS account selected through `terraform.tfvars`.
 
-It creates a two-AZ VPC, public/private subnets, one shared NAT Gateway, an Amazon EKS cluster and managed node group, an Amazon DocumentDB Serverless cluster, two private ECR repositories, GitHub Actions OIDC roles, an IAM role/policy for the AWS Load Balancer Controller, and account-wide AWS Budget notifications.
+It creates a two-AZ VPC, public/private subnets, one shared NAT Gateway, an Amazon EKS cluster and managed node group, an Amazon DocumentDB Serverless cluster, two private ECR repositories, a GitHub Actions OIDC role for image publishing, an IAM role/policy for the AWS Load Balancer Controller, and account-wide AWS Budget notifications.
 
 Terraform provisions the load balancer controller's IAM permissions but does not install its Kubernetes Deployment. Install the controller after the cluster is ready by following the [AWS EKS load balancer controller guide](https://docs.aws.amazon.com/eks/latest/userguide/aws-load-balancer-controller.html). The application chart creates an internet-facing HTTP ALB Ingress; HTTPS and a custom domain require additional configuration.
 
@@ -48,7 +48,7 @@ Use a separate checkout and Terraform state for every AWS account/environment. D
 
 ## After apply
 
-Terraform outputs include the cluster name, ECR repository URLs, GitHub IAM role ARNs, DocumentDB endpoint and Secrets Manager ARN, VPC ID, and AWS Load Balancer Controller role ARN. Configure the GitHub repository variables documented in the root README. Create the Kubernetes namespace and application runtime Secret before enabling workflow deployment.
+Terraform outputs include the cluster name, ECR repository URLs, the GitHub ECR publishing role ARN, DocumentDB endpoint and Secrets Manager ARN, VPC ID, and AWS Load Balancer Controller role ARN. Configure the GitHub repository variables documented in the root README. Create the Kubernetes namespace and application runtime Secret before applying the Argo CD Application.
 
 The DocumentDB password is managed by AWS in Secrets Manager. Do not store it in Terraform variables, GitHub variables, Helm values, or this repository. DocumentDB is private; application pods reach it through the VPC.
 
@@ -56,4 +56,4 @@ The DocumentDB password is managed by AWS in Secrets Manager. Do not store it in
 
 EKS, EC2, NAT Gateway, DocumentDB, ECR storage, public IPv4 addresses, ALBs, and data transfer may incur charges. The monthly AWS Budget only sends alerts; it does not stop or delete resources. Check the target account's credit eligibility and current prices before applying.
 
-Before destroying the environment, disable deployments and remove Kubernetes Ingresses and other Kubernetes-created AWS resources. Review a `terraform plan -destroy` carefully. DocumentDB deletion protection is disabled and `skip_final_snapshot = true`; destroy permanently deletes its data. Check for leftover resources Terraform does not manage.
+Before destroying the environment, remove the Argo CD Application and Kubernetes Ingresses so app resources and ALBs are cleaned up. Review a `terraform plan -destroy` carefully. DocumentDB deletion protection is disabled and `skip_final_snapshot = true`; destroy permanently deletes its data. Check for leftover resources Terraform does not manage.

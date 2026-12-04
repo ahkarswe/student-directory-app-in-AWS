@@ -3,6 +3,8 @@ name: Publish Docker images to Amazon ECR
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - helm/student-directory/values.yaml
   workflow_dispatch:
 
 permissions:
@@ -71,164 +73,67 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  deploy:
-    name: Deploy Helm release to EKS
+  update-image-tag:
+    name: Record the image tag for Argo CD
     runs-on: ubuntu-latest
     needs: publish
-    if: github.ref == 'refs/heads/main' && vars.EKS_DEPLOY_ENABLED == 'true'
+    if: github.ref == 'refs/heads/main'
     permissions:
-      contents: read
-      id-token: write
+      contents: write
     concurrency:
-      group: student-directory-eks-deploy-${{ vars.EKS_CLUSTER_NAME }}
+      group: student-directory-gitops-image-tag
       cancel-in-progress: false
-    env:
-      AWS_REGION: ${{ vars.AWS_REGION }}
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-      EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
-      AWS_EKS_DEPLOY_ROLE_ARN: ${{ vars.AWS_EKS_DEPLOY_ROLE_ARN }}
 
     steps:
       - name: Check out source
         uses: actions/checkout@v6
 
-      - name: Check required repository variables
+      - name: Skip if this commit is no longer the latest application commit
+        id: latest
         run: |
-          test -n "$AWS_REGION" || { echo "Set the AWS_REGION repository variable." >&2; exit 1; }
-          test -n "$AWS_ACCOUNT_ID" || { echo "Set the AWS_ACCOUNT_ID repository variable." >&2; exit 1; }
-          test -n "$EKS_CLUSTER_NAME" || { echo "Set the EKS_CLUSTER_NAME repository variable." >&2; exit 1; }
-          test -n "$AWS_EKS_DEPLOY_ROLE_ARN" || { echo "Set AWS_EKS_DEPLOY_ROLE_ARN to your EKS deployment role ARN." >&2; exit 1; }
-
-      - name: Set up kubectl
-        uses: azure/setup-kubectl@v4
-
-      - name: Set up Helm
-        uses: azure/setup-helm@v4
-
-      - name: Configure AWS credentials with OIDC
-        id: aws-creds
-        uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.AWS_EKS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Verify AWS account
-        run: |
-          actual_account_id="$(aws sts get-caller-identity --query Account --output text)"
-          test "$actual_account_id" = "$AWS_ACCOUNT_ID" || {
-            echo "The assumed role belongs to account $actual_account_id, expected $AWS_ACCOUNT_ID." >&2
-            exit 1
-          }
-
-      - name: Temporarily add this runner to the EKS API allowlist
-        id: open-eks-api
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          runner_cidr="$(curl --fail --silent --show-error --ipv4 https://checkip.amazonaws.com | tr -d '\r\n')/32"
-          original_cidrs="$(aws eks describe-cluster \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --query 'cluster.resourcesVpcConfig.publicAccessCidrs' \
-            --output json | jq -r 'join(",")')"
-
-          if [ -z "$original_cidrs" ]; then
-            echo "The EKS cluster returned an empty public API allowlist; refusing to change it." >&2
-            exit 1
+          git fetch origin main
+          latest_main="$(git rev-parse origin/main)"
+          if [ "$latest_main" != "$GITHUB_SHA" ]; then
+            echo "Current commit is no longer the tip of main; a newer workflow will update the chart tag."
+            echo "is-latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "is-latest=true" >> "$GITHUB_OUTPUT"
           fi
 
-          echo "original-cidrs=$original_cidrs" >> "$GITHUB_OUTPUT"
-          echo "runner-cidr=$runner_cidr" >> "$GITHUB_OUTPUT"
+      - name: Update the Helm image tag
+        if: steps.latest.outputs.is-latest == 'true'
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
 
-          if printf '%s' "$original_cidrs" | tr ',' '\n' | grep -Fxq "$runner_cidr"; then
-            echo "added-runner-cidr=false" >> "$GITHUB_OUTPUT"
+          path = Path("helm/student-directory/values.yaml")
+          content = path.read_text()
+          updated, count = re.subn(
+              r'(?m)^  tag: "[^"]+"$',
+              f'  tag: "{os.environ["IMAGE_TAG"]}"',
+              content,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Could not find the Helm image.tag value to update")
+          path.write_text(updated)
+          PY
+
+      - name: Commit image tag for Argo CD
+        if: steps.latest.outputs.is-latest == 'true'
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add helm/student-directory/values.yaml
+          if git diff --cached --quiet; then
+            echo "Helm values already point to this image tag."
             exit 0
           fi
-
-          echo "added-runner-cidr=true" >> "$GITHUB_OUTPUT"
-          allowed_cidrs="$(jq -nr --arg existing "$original_cidrs" --arg runner "$runner_cidr" \
-            '$existing | split(",") + [$runner] | unique | join(",")')"
-
-          update_id="$(aws eks update-cluster-config \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --resources-vpc-config "endpointPublicAccess=true,endpointPrivateAccess=true,publicAccessCidrs=$allowed_cidrs" \
-            --query 'update.id' \
-            --output text)"
-
-          aws eks wait cluster-active --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
-          update_status="$(aws eks describe-update \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --update-id "$update_id" \
-            --query 'update.status' \
-            --output text)"
-          if [ "$update_status" != "Successful" ]; then
-            echo "EKS API allowlist update finished with status: $update_status" >&2
-            exit 1
-          fi
-
-      - name: Configure kubectl for EKS
-        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
-
-      - name: Check deployment prerequisites
-        shell: bash
-        run: |
-          set -euo pipefail
-          kubectl get secret student-directory-runtime --namespace student-directory >/dev/null || {
-            echo "The student-directory namespace or its student-directory-runtime Secret is missing. Create the namespace and Secret once before enabling Helm deployment." >&2
-            exit 1
-          }
-
-      - name: Validate Helm chart
-        run: helm lint ./helm/student-directory
-
-      - name: Deploy Student Directory
-        run: |
-          helm upgrade --install student-directory ./helm/student-directory \
-            --namespace student-directory \
-            --set-string frontend.repository="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/student-directory-frontend" \
-            --set-string backend.repository="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/student-directory-backend" \
-            --set-string image.tag="$GITHUB_SHA" \
-            --wait --timeout 10m
-
-      - name: Remove this runner from the EKS API allowlist
-        if: ${{ always() && steps.aws-creds.outcome == 'success' && steps.open-eks-api.outputs.added-runner-cidr == 'true' }}
-        env:
-          RUNNER_CIDR: ${{ steps.open-eks-api.outputs.runner-cidr }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          current_cidrs="$(aws eks describe-cluster \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --query 'cluster.resourcesVpcConfig.publicAccessCidrs' \
-            --output json | jq -r 'join(",")')"
-          restored_cidrs="$(jq -nr --arg current "$current_cidrs" --arg runner "$RUNNER_CIDR" \
-            '$current | split(",") | map(select(. != $runner)) | unique | join(",")')"
-
-          if [ -z "$restored_cidrs" ]; then
-            echo "Refusing to leave the EKS public API without a CIDR allowlist." >&2
-            exit 1
-          fi
-
-          update_id="$(aws eks update-cluster-config \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --resources-vpc-config "endpointPublicAccess=true,endpointPrivateAccess=true,publicAccessCidrs=$restored_cidrs" \
-            --query 'update.id' \
-            --output text)"
-
-          aws eks wait cluster-active --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
-          update_status="$(aws eks describe-update \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --update-id "$update_id" \
-            --query 'update.status' \
-            --output text)"
-          if [ "$update_status" != "Successful" ]; then
-            echo "EKS API allowlist restore finished with status: $update_status" >&2
-            exit 1
-          fi
+          git commit -m "chore(gitops): deploy image ${IMAGE_TAG}"
+          git push origin HEAD:main

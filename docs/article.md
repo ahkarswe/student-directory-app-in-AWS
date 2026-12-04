@@ -16,18 +16,21 @@ The examples use placeholders. Replace `YOUR_AWS_ACCOUNT_ID` with the 12-digit I
 Developer
    │ push code to main
    ▼
-GitHub repository ── GitHub Actions (OIDC) ──► Amazon ECR
-                          │                       │
-                          │ Helm deploy           │ pulls images
-                          ▼                       ▼
-                     Amazon EKS ───────────► Student Directory pods
-                          │                       │
-                          │ Ingress               │ TLS database connection
-                          ▼                       ▼
-                    Public ALB              Amazon DocumentDB
+GitHub repository ──► GitHub Actions (OIDC) ──► Amazon ECR
+      ▲                       │                     │
+      │                       │ commits image tag  │ EKS pulls images
+      └───────────────────────┘                     ▼
+          Argo CD watches Git ◄────────────── Amazon EKS
+                 │                                  │
+                 └──── syncs Helm chart ───────────► Student Directory pods
+                                                    │
+                                Public ALB ◄── Ingress
+                                                    │ TLS database connection
+                                                    ▼
+                                              Amazon DocumentDB
 ```
 
-Terraform in this repository's `infrastructure/` directory creates the VPC, subnets, NAT Gateway, EKS cluster and worker nodes, DocumentDB cluster, ECR repositories, IAM/OIDC roles, and a monthly AWS Budget. Kubernetes components are a separate layer: the AWS Load Balancer Controller, application namespace and secret, Ingress, and optional Argo CD are installed after the cluster exists.
+Terraform in this repository's `infrastructure/` directory creates the VPC, subnets, NAT Gateway, EKS cluster and worker nodes, DocumentDB cluster, ECR repositories, IAM/OIDC roles, and a monthly AWS Budget. Kubernetes components are a separate layer: the AWS Load Balancer Controller, Argo CD, application namespace and secret, and Ingress are installed or created after the cluster exists.
 
 ## Why isolate the AWS account and Terraform state?
 
@@ -139,31 +142,27 @@ Use the Terraform output `aws_load_balancer_controller_role_arn` on the `kube-sy
 
 The application chart's Ingress requests an internet-facing ALB with HTTP on port 80. The current setup does not include a domain name, ACM certificate, or HTTPS listener. Add those separately before directing regular users to the service over HTTPS.
 
-## 7. Configure GitHub Actions for the new account
+## 7. Configure GitHub Actions for continuous integration
 
-The Terraform input `github_repository` controls which repository may assume the two OIDC roles. Set it to the actual fork in `owner/name` format, such as `YOUR_GITHUB_OWNER/YOUR_GITHUB_REPOSITORY`. The trust policy permits only that repository's `main` branch. Terraform creates these roles in your AWS account:
-
-- `StudentDirectoryGitHubECRPush` publishes frontend and backend images to ECR.
-- `StudentDirectoryGitHubEKSDeploy` can deploy the Helm release to the `student-directory` namespace.
+The Terraform input `github_repository` sets the GitHub OIDC trust subject. Set it to your fork in `owner/name` format, for example `YOUR_GITHUB_OWNER/YOUR_GITHUB_REPOSITORY`. Terraform creates one GitHub role, `StudentDirectoryGitHubECRPush`, scoped to that repository's `main` branch. GitHub Actions uses this role to publish images; it does not receive Kubernetes credentials or connect to the EKS API.
 
 In the fork's **Settings → Secrets and variables → Actions → Variables**, add:
 
 | Variable | Value |
 | --- | --- |
 | `AWS_ACCOUNT_ID` | Your 12-digit account ID |
-| `AWS_REGION` | Region used for Terraform, for example `ap-southeast-1` |
+| `AWS_REGION` | Region used for Terraform, such as `ap-southeast-1` |
 | `AWS_ECR_PUSH_ROLE_ARN` | Terraform output `github_actions_ecr_push_role_arn` |
-| `AWS_EKS_DEPLOY_ROLE_ARN` | Terraform output `github_actions_eks_deploy_role_arn` |
-| `EKS_CLUSTER_NAME` | Terraform output `cluster_name` |
-| `EKS_DEPLOY_ENABLED` | Leave unset initially; set to `true` only when ready to deploy |
 
-The workflow reads these variables and uses GitHub OIDC to obtain temporary AWS credentials. Do not add long-lived AWS access keys to GitHub. The workflow builds images on a push to `main`; its Helm deployment job is gated by `EKS_DEPLOY_ENABLED` and should remain disabled until the namespace and runtime Secret are ready.
+Enable Actions for the fork. Before the first build, update `frontend.repository` and `backend.repository` in `helm/student-directory/values.yaml` to your account's ECR repository URLs. Also change `repoURL` in `gitops/argocd/student-directory.yaml` to the public URL of your fork.
 
-The deployment workflow temporarily adds the GitHub runner's current IPv4 `/32` to the EKS public API allowlist and removes it at the end of the job. If a workflow is forcibly terminated, inspect the allowlist for a stale runner CIDR.
+On a push to `main`, the workflow builds and pushes the frontend and backend images with the commit SHA as their tag. When both builds pass, a separate job updates `image.tag` in `helm/student-directory/values.yaml` and commits that change to `main`. The workflow ignores pushes that change only this values file, preventing a CI loop. This Git commit is the handoff from CI to CD: GitHub Actions publishes the artifact and Argo CD deploys the version declared in Git.
+
+For the first deployment, use **Actions → Publish Docker images to Amazon ECR → Run workflow** on `main`, or push an application change to `main`. Wait for both image builds and the follow-up `chore(gitops): deploy image ...` commit to succeed before registering the Argo CD Application.
 
 ## 8. Add the application namespace and secret
 
-Before enabling automatic Helm deployment, create the `student-directory` namespace and the `student-directory-runtime` Secret. The Secret must contain `MONGO_URI`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `JWT_SECRET`. Use the DocumentDB endpoint and managed credentials for this account. Keep the MongoDB connection TLS settings and CA bundle path consistent with the backend image.
+Before Argo CD first syncs the Helm chart, create the `student-directory` namespace and the `student-directory-runtime` Secret. The Secret must contain `MONGO_URI`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `JWT_SECRET`. Use the DocumentDB endpoint and managed credentials for this account. Keep the MongoDB connection TLS settings and CA bundle path consistent with the backend image.
 
 ```bash
 kubectl create namespace student-directory
@@ -177,11 +176,46 @@ kubectl create secret generic student-directory-runtime \
 
 Populate those shell variables from a secure source. Never put real values in the article, source control, or an unprotected terminal history. DocumentDB is private to the VPC; application pods can reach it, but a normal home WSL connection cannot directly reach the private database endpoint.
 
-## 9. Deploy and verify
+## 9. Install Argo CD and register the application
 
-After merging the workflow and Helm changes, the GitHub Actions workflow builds and publishes both images to the account's ECR repositories. When `EKS_DEPLOY_ENABLED` is `true`, the workflow also deploys the Helm release.
+Install Argo CD in the cluster. Select a current Argo CD release and pin its version rather than using a moving branch for repeatable environments:
 
-Check the workload and Ingress:
+```bash
+kubectl create namespace argocd
+ARGOCD_VERSION="vX.Y.Z" # replace with a current release
+kubectl apply --namespace argocd --server-side --force-conflicts \
+  --filename "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml"
+kubectl wait --namespace argocd --for=condition=Available deployment --all --timeout=10m
+```
+
+The default Argo CD installation is not publicly exposed. Use port forwarding to reach its UI from your workstation:
+
+```bash
+kubectl port-forward --namespace argocd service/argocd-server 8080:443
+```
+
+In a second terminal, retrieve the initial admin password and open `https://localhost:8080`:
+
+```bash
+kubectl get secret argocd-initial-admin-secret \
+  --namespace argocd \
+  --output jsonpath='{.data.password}' | base64 --decode
+```
+
+The server uses a self-signed certificate by default, so the browser may show a certificate warning for this local port-forward. Sign in as `admin`, change the initial password, and remove the initial password Secret after confirming the new login.
+
+Confirm that `gitops/argocd/student-directory.yaml` points to your fork, then create the Argo CD Application:
+
+```bash
+kubectl apply --filename gitops/argocd/student-directory.yaml
+kubectl get applications.argoproj.io --namespace argocd
+```
+
+This Application tracks `main`, renders the Helm chart from `helm/student-directory`, and enables automated sync, pruning, and self-healing. Argo CD now owns the application release; GitHub Actions only builds images and commits the desired image tag.
+
+## 10. Verify the GitOps deployment
+
+After the image-tag commit reaches `main`, Argo CD should report the application as `Synced` and `Healthy`. Check its resources and the public Ingress:
 
 ```bash
 kubectl get pods,services,ingress --namespace student-directory
@@ -189,9 +223,9 @@ kubectl rollout status deployment/student-directory-frontend --namespace student
 kubectl rollout status deployment/student-directory-backend --namespace student-directory
 ```
 
-Open the ALB DNS name shown in the Ingress `ADDRESS` field using HTTP. If using Argo CD instead of direct Helm deployment from GitHub Actions, make Argo CD the single owner of the Helm release and disable the workflow's EKS deployment job. Two controllers should not independently reconcile the same release.
+Open the ALB DNS name shown in the Ingress `ADDRESS` field using HTTP. Do not run `helm upgrade` from GitHub Actions for this release; Argo CD is the CD controller.
 
-## Cost and cleanup
+## 11. Cost and cleanup
 
 Review Billing, Credits, and Cost Explorer while the environment is running. The Budget alerts do not stop charges. EKS control-plane fees, NAT Gateway, EC2 nodes, DocumentDB, public IPv4 addresses, and ALBs can continue to incur cost even when the application receives no traffic. Review current pricing for the selected Region before leaving resources running.
 
